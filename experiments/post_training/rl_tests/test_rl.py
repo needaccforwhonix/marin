@@ -26,19 +26,34 @@ from finestore.rl.run_records import (
     read_evaluations,
     write_attempt,
 )
+from finestore.rl.strata import TaskStrata
 from iris.client.client import IrisContext, iris_ctx_scope
 from iris.cluster.client.job_info import JobInfo, set_job_info
 from iris.cluster.types import JobName
 from iris.resources.state import JobState
 from marin.execution.artifact import Artifact
 from marin.execution.lazy import OUT, ArtifactStep, apply, materialized_config, run
+from marin.experiment.cli import graph_handles
 from marin.rl import skyrl as skyrl_api
-from marin.rl.cli import RUN_INDEX_ENV
+from marin.rl.cli import RUN_INDEX_ENV, _coordinator_request
 from marin.rl.skyrl import ArtifactHfModel, SkyRLRun
 from marin.training.training import LevanterCheckpoint
 from rigging.filesystem.storage_path import StoragePath
 from rigging.provenance import Provenance
+from rigging.timing import Duration
 from skyrlrecipe.documents import set_path
+from taskcompendium.models import (
+    AnswerType,
+    CommandSemantics,
+    ConversationInput,
+    EnvironmentRequirements,
+    GraderMachine,
+    PlainText,
+    ScriptGrader,
+    Source,
+    TaskSpec,
+    TextMessage,
+)
 
 from experiments.post_training import rl as snowball
 from experiments.post_training import rl_compose as recipe
@@ -66,7 +81,16 @@ from experiments.post_training.rl_tests.fixtures import (
 from experiments.post_training.rl_tests.fixtures import write_json as _json
 from experiments.post_training.skyrl_test_support import read_skyrl_metrics, run_native_test, selection_summary
 from experiments.post_training.snowball_sft import OPENTHOUGHTS_32K_4NODE
-from experiments.post_training.task_curation.selection import FULL_VALIDATION_FILENAME, VALIDATION_FILENAME
+from experiments.post_training.task_curation.selection import (
+    FULL_VALIDATION_FILENAME,
+    SUMMARY_FILENAME,
+    TASK_SCHEMA,
+    TASK_SPEC_COLUMN,
+    TRAIN_FILENAME,
+    VALIDATION_FILENAME,
+    TrainingHoldout,
+    curriculum_holdout_step,
+)
 from vendor.skyrl.marinskyrl.model_files import MODEL_MANIFEST_FILENAME
 
 pytestmark = [pytest.mark.usefixtures("source_provenance"), pytest.mark.timeout(180)]
@@ -1533,3 +1557,132 @@ def test_train_long_reenters_the_model_module_and_reports_checkpoint_evaluations
         receipt["result"]["state"] = "failed"
     result = invoke_with_preflight_stub(entry)
     assert result.exit_code == 3 and published[-1].status == "failed", (result.output, result.exception)
+
+
+@pytest.mark.parametrize("model,rl_updates,coordinator_hours", [("mochi", 72, 96), ("snowball", 36, 72)])
+def test_curriculum_preset_validates_on_a_training_holdout_and_exports_the_best_window(
+    model, rl_updates, coordinator_hours, tmp_path, monkeypatch, selection, mochi_sft_presets
+):
+    prefix = "s3://marin-test/curriculum"
+    monkeypatch.setenv("MARIN_PREFIX", prefix)
+    fake_s3_checkpoint(monkeypatch, prefix, tmp_path / "cloud")
+    monkeypatch.setattr(snowball, "read_skyrl_attempt", lambda _path: None)
+    monkeypatch.setattr(recipe, "artifact_prefix", lambda _cluster: prefix)
+    table = MOCHI if model == "mochi" else snowball_model.SNOWBALL
+    sft = mochi_sft_presets["periodic"] if model == "mochi" else OPENTHOUGHTS_32K_4NODE
+    plans = []
+    monkeypatch.setattr("marin.experiment.cli._print_plan", plans.extend)
+    arguments = [
+        "--preset",
+        "train-long-agentic-curriculum",
+        "--tasks",
+        SELECTION_IDENTITY,
+        "--sft",
+        sft.name,
+        "--version",
+        "2026.12.01.1",
+        "--plan",
+    ]
+    command = snowball.command(table, argv=tuple(arguments), sft_presets=lambda: (sft,))
+    result = CliRunner().invoke(command, arguments)
+    assert result.exit_code == 0, (result.output, result.exception)
+    run_step = plans[0]
+    launch = yaml.safe_load(materialized_config(run_step, str(tmp_path)).launch_config_yaml)
+    trainer = launch["skyrl"]["trainer"]
+    assert trainer["max_steps"] == rl_updates
+    assert trainer["eval_interval"] == 3
+    assert trainer["checkpoint_keep_every"] == 3
+    callbacks = {item["type"]: item for item in trainer["callbacks"]}
+    assert callbacks["checkpoint"]["save_steps"] == callbacks["evaluation"]["eval_steps"] == 3
+    assert callbacks["best_checkpoint"]["expected_tasks"] == 200
+    assert callbacks["best_checkpoint"]["selection_window"] == 3
+    assert trainer["hf_export_checkpoint"] == "best"
+    # Training and validation read the two halves of one derived selection.
+    assert (
+        launch["inputs"]["train_data"][0]["uri"].rsplit("/", 1)[0]
+        == launch["inputs"]["validation_data"][0]["uri"].rsplit("/", 1)[0]
+    )
+    holdouts = [step for step in graph_handles([run_step]) if "-holdout-" in step.name]
+    assert holdouts and all(step.version == "2026.11.25.1" for step in holdouts)
+    execution = skyrl_api.skyrl_execution(run_step)
+    assert execution.coordinator_timeout_hours == coordinator_hours
+    environment = {key: "fixture" for key in execution.required_env_vars}
+    _, request = _coordinator_request([run_step], "experiments.post_training.snowball_rl", (), Path.cwd(), environment)
+    assert request.timeout == Duration.from_seconds(coordinator_hours * 3600)
+
+    refused = CliRunner().invoke(command, [*arguments, "--checkpoint-every", "6"])
+    assert refused.exit_code == 4, (refused.output, refused.exception)
+    assert "owns best-checkpoint retention" in refused.output
+
+
+def test_curriculum_holdout_is_seeded_disjoint_and_records_its_population(tmp_path, monkeypatch):
+    monkeypatch.setenv("MARIN_PREFIX", str(tmp_path / "outputs"))
+    root = tmp_path / "curriculum"
+    root.mkdir()
+    tags = TaskStrata(family="nonagentic", source="fixture", aai_category="general").model_dump()
+    rows = []
+    for index in range(620):
+        identifier = f"task-{index}"
+        task = TaskSpec(
+            id=identifier,
+            source=Source(dataset="fixture", revision="1", row=identifier, importer_revision="1"),
+            context=ConversationInput(events=(TextMessage(role="user", content=f"Solve {index}."),)),
+            environment_requirements=EnvironmentRequirements(),
+            answer_type=AnswerType.TEXT,
+            answer_format=PlainText(),
+            grader=ScriptGrader(
+                argv=("python", "/grade.py"),
+                placement=GraderMachine(
+                    environment=EnvironmentRequirements(
+                        command_semantics=CommandSemantics.LINUX_PROCESS, packages_lock="numpy==2.3.5\n"
+                    )
+                ),
+            ),
+        )
+        rows.append({TASK_SPEC_COLUMN: task.model_dump_json(), **tags})
+    pq.write_table(pa.Table.from_pylist(rows, schema=TASK_SCHEMA), root / TRAIN_FILENAME)
+    (root / SUMMARY_FILENAME).write_text(
+        json.dumps({"recipe": {"heldout": []}, "selection_strata": {"name": "curriculum", "version": "2026.11.25"}})
+    )
+    source = ArtifactStep.adopt("tests/curriculum", "2026.11.25", str(root))
+
+    def ids(values):
+        return {json.loads(row[TASK_SPEC_COLUMN])["id"] for row in values}
+
+    results = []
+    for seed in (17, 18):
+        step = curriculum_holdout_step(source, TrainingHoldout(count=200, seed=seed))
+        run(step)
+        directory = Path(step.path())
+        train = pq.read_table(directory / TRAIN_FILENAME).to_pylist()
+        val = pq.read_table(directory / VALIDATION_FILENAME).to_pylist()
+        assert len(train) == 420 and len(val) == 200
+        assert ids(train).isdisjoint(ids(val))
+        assert ids(train) | ids(val) == ids(rows)
+        summary = json.loads((directory / SUMMARY_FILENAME).read_text())
+        assert summary["training_holdout"]["count"] == 200
+        assert summary["training_holdout"]["seed"] == seed
+        assert summary["training_holdout"]["population"] == 620
+        assert set(summary["validation_task_ids"]) == ids(val)
+        results.append(ids(val))
+    assert results[0] != results[1]
+    reversed_root = tmp_path / "reversed"
+    reversed_root.mkdir()
+    pq.write_table(pa.Table.from_pylist(list(reversed(rows)), schema=TASK_SCHEMA), reversed_root / TRAIN_FILENAME)
+    (reversed_root / SUMMARY_FILENAME).write_bytes((root / SUMMARY_FILENAME).read_bytes())
+    repeated = curriculum_holdout_step(
+        ArtifactStep.adopt("tests/reversed", "2026.11.25", str(reversed_root)), TrainingHoldout(count=200, seed=17)
+    )
+    run(repeated)
+    assert ids(pq.read_table(Path(repeated.path()) / VALIDATION_FILENAME).to_pylist()) == results[0]
+    assert len(pq.read_table(root / TRAIN_FILENAME)) == 620
+
+
+def test_best_checkpoint_uses_three_evaluation_mean_and_restores_window(tmp_path):
+    result = run_native_test("cloud.iris.tests.native_best_checkpoint_window", [str(tmp_path)])
+    assert result["selected"]["step"] == 15
+    assert result["selected"]["accuracy"] == pytest.approx(0.6)
+    assert result["windows"][:2] == [None, None]
+    assert result["windows"][2:] == pytest.approx([0.4, 1.1 / 3, 0.6, 1.7 / 3])
+    assert result["saved"] == [9, 15]
+    assert result["export"] == result["selected"]

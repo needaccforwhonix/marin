@@ -281,7 +281,7 @@ def build_experiment(
     evaluation_inputs = [
         (evaluation.name, source.name, source.version)
         for evaluation in preset.evaluations
-        for source in (recipe.evaluation_source(evaluation, selection, default, preset.held_out_tasks),)
+        for source in (recipe.evaluation_source(evaluation, selection, default, preset),)
     ]
     changes = {
         "tasks": (selection.name, selection.version),
@@ -1035,8 +1035,15 @@ def command(
             raise click.BadParameter("use a 1-48 character control batch identifier", param_hint="--control")
         if control and any(value is not None for value in (checkpoints, checkpoint_every, export, priority)):
             raise click.BadParameter("controls use only the preset's default run options")
+        declared = table.by_name[preset_name]
+        if (
+            declared.evaluations
+            and declared.evaluations[0].training_holdout is not None
+            and any(value is not None for value in (checkpoints, checkpoint_every, export))
+        ):
+            raise click.BadParameter(f"{declared.name} owns best-checkpoint retention and export")
         preset = _with_run_options(
-            table.by_name[preset_name],
+            declared,
             checkpoints=checkpoints,
             checkpoint_every=checkpoint_every,
             export=export,
