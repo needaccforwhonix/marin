@@ -729,9 +729,10 @@ async def _create_chat_completion(ctx: InferenceContext, request: ChatCompletion
 
         # Create future and submit request
         future: asyncio.Future = asyncio.Future()
+        max_tokens = request.max_completion_tokens if request.max_completion_tokens is not None else request.max_tokens
         ctx.submit_request(
             prompt_tokens=prompt_tokens,
-            max_tokens=request.max_tokens,
+            max_tokens=max_tokens,
             temperature=request.temperature,
             top_p=request.top_p,
             stop_tokens=stop_tokens,
@@ -859,7 +860,12 @@ class InferenceServer:
         @app.get("/v1/models")
         async def list_models() -> dict:
             model = Model(id=model_name, object="model", created=int(time.time()), owned_by="levanter")
-            return {"object": "list", "data": [model.model_dump(mode="json")]}
+            return {
+                "object": "list",
+                "data": [
+                    {**model.model_dump(mode="json"), "max_model_len": inference_context.engine.config.max_seq_len}
+                ],
+            }
 
         # A streaming request returns a StreamingResponse, which FastAPI passes through
         # untouched; `response_model` still describes the non-streaming body.

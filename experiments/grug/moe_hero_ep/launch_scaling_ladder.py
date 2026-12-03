@@ -45,6 +45,8 @@ Changelog:
         every 500 steps. Its learning rate moves from 5% to 1% of peak over those steps. The run forks
         hero-ctx65k-step372k at step 390251 and restores the average of its last 11 permanent checkpoints (see
         ``trigger_hero.sh``).
+    2026-11-08 (#8435): the same extension, from the same checkpoint, replaces qk_mult_long_scale 1.108 with log
+        scaling from floor 65536, slope 0.1, power 2. This run, hero-lce-log65536sq-step390k, is the 262K recipe.
 """
 
 import dataclasses
@@ -102,6 +104,7 @@ from experiments.grug.moe_hero_ep.hero_recipe import (
     HERO_TOKENS_PER_RACK,
     HERO_WATCH_INTERVAL,
     HeroThroughputResult,
+    hero_eval_seq_lens,
     hero_expert_axis_size,
     hero_grug_trainer_config,
     hero_rack_batch_size,
@@ -488,6 +491,7 @@ def build_ladder_run(
             eval=GrugEvalConfig(
                 steps_per_eval=steps_per_eval,
                 eval_batch_size=eval_batch_size,
+                seq_lens=hero_eval_seq_lens(model.max_seq_len) if size == "d6144" else None,
                 # The capacity-limited eval breaks the ragged train step at d6144 (#8861). The
                 # dropless eval is the reported metric.
                 eval_current=False,

@@ -1,4 +1,4 @@
-"""Training metadata, reward shaping, token checks, and rollout retention."""
+"""Finalize trajectory metadata, rewards, and token alignment metrics."""
 
 from collections.abc import Mapping
 from typing import Any
@@ -8,14 +8,10 @@ from skyrl_train.metric_names import (
     TIS_ALIGNMENT_ALERT_METRIC,
     TIS_ALIGNMENT_FAIL_COUNT_METRIC,
     TIS_EXACT_MATCH_FRACTION_METRIC,
-    TIS_LCS_FALLBACK_ALERT_METRIC,
-    TIS_LCS_FALLBACK_FRACTION_METRIC,
-    TIS_LCS_FALLBACK_MESSAGES_METRIC,
     TIS_UNALIGNED_FRACTION_METRIC,
 )
 from skyrl_train.trajectory_runners.types import TrajectoryBatch, TrajectoryRequestBatch
 from skyrl_train.trajectory_runners.trajectory_reward_shaping import shape_trajectory_rewards
-from skyrl_train.trajectory_runners.trajectory_retention import RetentionSink, retain_trajectories
 from skyrl_train.rollout_observability import rollout_phase
 
 
@@ -68,13 +64,12 @@ def propagate_data_sources(input_batch: TrajectoryRequestBatch, output: Trajecto
         raise ValueError("output trajectory ID has no matching request source label") from error
 
 
-async def finalize_trajectory_batch(
+def finalize_trajectory_batch(
     input_batch: TrajectoryRequestBatch,
     output: TrajectoryBatch,
     config: Mapping[str, Any],
-    sink: RetentionSink | None,
 ) -> TrajectoryBatch:
-    """Attach request identity, apply rewards, and retain the completed output."""
+    """Attach request identity, apply rewards, and record token alignment."""
     trajectory_ids = input_batch.trajectory_ids
     if trajectory_ids is not None and output.get("trajectory_ids") is None:
         if len(trajectory_ids) != len(output["response_ids"]):
@@ -89,9 +84,6 @@ async def finalize_trajectory_batch(
     with rollout_phase("finalize"):
         shape_trajectory_rewards(output, config.get("trajectory_reward_shaping"))
         add_alignment_metrics(output)
-        if sink is not None:
-            with rollout_phase("retain"):
-                await retain_trajectories(sink, input_batch, output)
     return output
 
 
@@ -125,11 +117,8 @@ def add_alignment_metrics(output: TrajectoryBatch) -> None:
         {
             TIS_ALIGNED_TOKENS_METRIC: float(aligned_tokens),
             TIS_EXACT_MATCH_FRACTION_METRIC: 1.0 if aligned_tokens else 0.0,
-            TIS_LCS_FALLBACK_FRACTION_METRIC: 0.0,
             TIS_UNALIGNED_FRACTION_METRIC: 0.0,
             TIS_ALIGNMENT_FAIL_COUNT_METRIC: 0.0,
-            TIS_LCS_FALLBACK_MESSAGES_METRIC: 0.0,
-            TIS_LCS_FALLBACK_ALERT_METRIC: 0.0,
             TIS_ALIGNMENT_ALERT_METRIC: 0.0,
         }
     )

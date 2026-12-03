@@ -36,6 +36,7 @@ DEFAULT_WANDB_PROJECT = "marin_moe"
 # The hero started at 4K context with 1024 sequences per rack. Every later context keeps those tokens
 # per rack per update.
 HERO_INITIAL_SEQ_LEN = 4096
+HERO_FIXED_EVAL_SEQ_LENS = (4096, 65_536, 262_144)
 HERO_TOKENS_PER_RACK = 1024 * HERO_INITIAL_SEQ_LEN
 HERO_EP_NODES = 16
 HERO_GPUS_PER_NODE = 4
@@ -44,6 +45,8 @@ HERO_RACK_GPUS = HERO_EP_NODES * HERO_GPUS_PER_NODE
 # The hero's context-parallel degree. Each rack splits into HERO_RACK_GPUS // HERO_CONTEXT_AXIS_SIZE expert
 # shards of HERO_CONTEXT_AXIS_SIZE sequence shards each (see `hero_expert_axis_size`).
 HERO_CONTEXT_AXIS_SIZE = 4
+# The hero's pretraining schedule length; its optimizer hyperparameters are scaled from it.
+HERO_SCHEDULE_STEPS = 390_251
 # Steps the hero trains past the end of its schedule, and the learning rate over them. None stops at the
 # schedule's end. A deploy PR sets this; the schedule length, and everything it sizes, stays as it is.
 HERO_SCHEDULE_EXTENSION: ScheduleExtension | None = ScheduleExtension(steps=3240, final_lr_ratio=0.01)
@@ -81,6 +84,11 @@ def hero_rack_batch_size(seq_len: int) -> int:
     if HERO_TOKENS_PER_RACK % seq_len:
         raise ValueError(f"seq_len={seq_len} must divide the hero's {HERO_TOKENS_PER_RACK} tokens per rack")
     return HERO_TOKENS_PER_RACK // seq_len
+
+
+def hero_eval_seq_lens(train_seq_len: int) -> tuple[int, ...]:
+    """Return the current context and any fixed eval lengths already reached by training."""
+    return tuple(length for length in sorted({train_seq_len, *HERO_FIXED_EVAL_SEQ_LENS}) if length <= train_seq_len)
 
 
 def hero_expert_axis_size(context_axis_size: int) -> int:

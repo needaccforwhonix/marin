@@ -8,11 +8,16 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 import pytest
-from jax.sharding import AxisType, Mesh
+from jax.sharding import AxisType, Mesh, NamedSharding
+from jax.sharding import PartitionSpec as P
 from levanter.grug.attention import AttentionMask
 from levanter.testing.devices import use_test_devices
 
 from experiments.grug.moe_hero_ep import model
+from experiments.grug.moe_hero_ep.grugmuon_hero import (
+    _newtonschulz_padded_stack_sharded,
+    _zeropower_via_newtonschulz_local,
+)
 
 
 def _mesh(devices, *, context, expert):
@@ -71,7 +76,9 @@ def test_log_scaling_context_parallel_logits_match_unsharded_sequence():
     # The per-row scale reads global key positions. A scale built from each shard's local positions
     # would leave CP4's later shards below the floor and diverge from CP1.
     with use_test_devices(4) as devices:
-        config = _tiny_config(max_seq_len=16, capacity_factor=8.0, log_scaling_n_floor=4)
+        config = _tiny_config(
+            max_seq_len=16, capacity_factor=8.0, log_scaling_n_floor=4, log_scaling_alpha=0.1, log_scaling_power=1.0
+        )
         tokens = np.random.default_rng(0).integers(0, config.vocab_size, size=(4, 16), dtype=np.int32)
         # One row is unpacked, and the rest carry a document boundary or padding off a shard boundary.
         segment_ids = np.zeros((4, 16), dtype=np.int32)
@@ -87,7 +94,34 @@ def test_log_scaling_context_parallel_logits_match_unsharded_sequence():
 
         cp4 = logits(config, context=4, expert=1)
         cp1 = logits(config, context=1, expert=4)
-        off = logits(dataclasses.replace(config, log_scaling_n_floor=None), context=4, expert=1)
+        off = logits(
+            dataclasses.replace(config, log_scaling_n_floor=None, log_scaling_alpha=None, log_scaling_power=None),
+            context=4,
+            expert=1,
+        )
 
     np.testing.assert_allclose(cp4, cp1, rtol=1e-5, atol=1e-5)
     assert np.max(np.abs(cp4 - off)) > 1e-3
+
+
+@pytest.mark.multidevice
+@pytest.mark.parametrize(
+    "spec",
+    [P(None, ("data", "expert", "context"), "model"), P(None, "model", ("data", "expert", "context"))],
+    ids=["fan_in_split", "fan_out_split"],
+)
+def test_ep_padded_newton_schulz_context_split_stack_avoids_gather(spec):
+    # Output placement and values alone cannot detect a gather of the whole stack on the way in.
+    with use_test_devices(4) as devices:
+        mesh = _mesh(devices, context=2, expert=2)
+        sharding = NamedSharding(mesh, spec)
+        values = np.random.default_rng(0).normal(size=(3, 8, 4)).astype(np.float32)
+        reference = jax.jit(jax.vmap(_zeropower_via_newtonschulz_local))(jnp.asarray(values, dtype=jnp.bfloat16))
+        x = jax.device_put(jnp.asarray(values, dtype=jnp.bfloat16), sharding)
+        apply_ns = jax.jit(lambda y: _newtonschulz_padded_stack_sharded(y, target_sharding=sharding))
+        with jax.set_mesh(mesh):
+            hlo = apply_ns.lower(x).compile().as_text()
+            out = apply_ns(x)
+        assert out.sharding == sharding
+        np.testing.assert_array_equal(np.asarray(out), np.asarray(reference))
+        assert "all-gather" not in hlo, "the padded stack was gathered whole"
